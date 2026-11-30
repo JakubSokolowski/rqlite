@@ -1,0 +1,108 @@
+name: rqlite-hunt
+
+services:
+  rqlite1:
+    image: rqlite/rqlite:latest
+    user: "0:0"
+    entrypoint: ["/bin/rqlited"]
+    command:
+      - -node-id=rqlite1
+      - -http-addr=0.0.0.0:4001
+      - -http-adv-addr=rqlite1:4001
+      - -raft-addr=0.0.0.0:4002
+      - -raft-adv-addr=rqlite1:4002
+      - -bootstrap-expect=3
+      - -join=rqlite1:4002,rqlite2:4002,rqlite3:4002
+      - -raft-snap=20
+      - -raft-snap-int=500ms
+      - -raft-snap-wal-size=32768
+      - -raft-heartbeat-timeout=300ms
+      - -raft-election-timeout=300ms
+      - -raft-commit-timeout=25ms
+      - /rqlite/file/data
+    volumes:
+      - rqlite1_data:/rqlite/file
+    ports:
+      - "4001:4001"
+
+  rqlite2:
+    image: rqlite/rqlite:latest
+    user: "0:0"
+    entrypoint: ["/bin/rqlited"]
+    command:
+      - -node-id=rqlite2
+      - -http-addr=0.0.0.0:4001
+      - -http-adv-addr=rqlite2:4001
+      - -raft-addr=0.0.0.0:4002
+      - -raft-adv-addr=rqlite2:4002
+      - -bootstrap-expect=3
+      - -join=rqlite1:4002,rqlite2:4002,rqlite3:4002
+      - -raft-snap=20
+      - -raft-snap-int=500ms
+      - -raft-snap-wal-size=32768
+      - -raft-heartbeat-timeout=300ms
+      - -raft-election-timeout=300ms
+      - -raft-commit-timeout=25ms
+      - /rqlite/file/data
+    depends_on:
+      rqlite1:
+        condition: service_started
+    volumes:
+      - rqlite2_data:/rqlite/file
+
+  rqlite3:
+    image: rqlite/rqlite:latest
+    user: "0:0"
+    entrypoint: ["/bin/rqlited"]
+    command:
+      - -node-id=rqlite3
+      - -http-addr=0.0.0.0:4001
+      - -http-adv-addr=rqlite3:4001
+      - -raft-addr=0.0.0.0:4002
+      - -raft-adv-addr=rqlite3:4002
+      - -bootstrap-expect=3
+      - -join=rqlite1:4002,rqlite2:4002,rqlite3:4002
+      - -raft-snap=20
+      - -raft-snap-int=500ms
+      - -raft-snap-wal-size=32768
+      - -raft-heartbeat-timeout=300ms
+      - -raft-election-timeout=300ms
+      - -raft-commit-timeout=25ms
+      - /rqlite/file/data
+    depends_on:
+      rqlite1:
+        condition: service_started
+    volumes:
+      - rqlite3_data:/rqlite/file
+
+  driver:
+    build:
+      context: ./driver
+      dockerfile: Dockerfile
+    environment:
+      RQLITE_NODES: "http://rqlite1:4001,http://rqlite2:4001,http://rqlite3:4001"
+    depends_on:
+      rqlite1:
+        condition: service_started
+      rqlite2:
+        condition: service_started
+      rqlite3:
+        condition: service_started
+    labels:
+      savescum.role: driver
+      savescum.setup_complete: manual
+      savescum.faults.target: "false"
+      savescum.faults.initial_delay_ms: "200"
+      savescum.faults.min_interval_ms: "300"
+      savescum.faults.max_interval_ms: "900"
+      savescum.faults.restart_delay_ms: "200"
+      savescum.faults.clock_jump_min_ms: "2000"
+      savescum.faults.clock_jump_max_ms: "15000"
+      savescum.faults.power_loss_mode: "mixed"
+      savescum.faults.power_loss_volume_mib: "64"
+      savescum.faults.swarm: "true"
+
+volumes:
+  rqlite1_data: {}
+  rqlite2_data: {}
+  rqlite3_data: {}
