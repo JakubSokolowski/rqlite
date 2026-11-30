@@ -5,14 +5,14 @@ services:
     image: rqlite/rqlite:latest
     user: "0:0"
     entrypoint: ["/bin/rqlited"]
+    environment:
+      GOMAXPROCS: "1"
     command:
       - -node-id=rqlite1
       - -http-addr=0.0.0.0:4001
       - -http-adv-addr=rqlite1:4001
       - -raft-addr=0.0.0.0:4002
       - -raft-adv-addr=rqlite1:4002
-      - -bootstrap-expect=3
-      - -join=rqlite1:4002,rqlite2:4002,rqlite3:4002
       - -raft-snap=20
       - -raft-snap-int=500ms
       - -raft-snap-wal-size=32768
@@ -29,14 +29,17 @@ services:
     image: rqlite/rqlite:latest
     user: "0:0"
     entrypoint: ["/bin/rqlited"]
+    environment:
+      GOMAXPROCS: "1"
     command:
       - -node-id=rqlite2
       - -http-addr=0.0.0.0:4001
       - -http-adv-addr=rqlite2:4001
       - -raft-addr=0.0.0.0:4002
       - -raft-adv-addr=rqlite2:4002
-      - -bootstrap-expect=3
-      - -join=rqlite1:4002,rqlite2:4002,rqlite3:4002
+      - -join=rqlite1:4002,rqlite3:4002
+      - -join-interval=500ms
+      - -join-attempts=30
       - -raft-snap=20
       - -raft-snap-int=500ms
       - -raft-snap-wal-size=32768
@@ -54,14 +57,17 @@ services:
     image: rqlite/rqlite:latest
     user: "0:0"
     entrypoint: ["/bin/rqlited"]
+    environment:
+      GOMAXPROCS: "1"
     command:
       - -node-id=rqlite3
       - -http-addr=0.0.0.0:4001
       - -http-adv-addr=rqlite3:4001
       - -raft-addr=0.0.0.0:4002
       - -raft-adv-addr=rqlite3:4002
-      - -bootstrap-expect=3
-      - -join=rqlite1:4002,rqlite2:4002,rqlite3:4002
+      - -join=rqlite1:4002,rqlite2:4002
+      - -join-interval=500ms
+      - -join-attempts=30
       - -raft-snap=20
       - -raft-snap-int=500ms
       - -raft-snap-wal-size=32768
