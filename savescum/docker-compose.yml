@@ -7,6 +7,7 @@ services:
     entrypoint: ["/bin/rqlited"]
     environment:
       GOMAXPROCS: "1"
+      GOMEMLIMIT: "192MiB"
     command:
       - -node-id=rqlite1
       - -http-addr=0.0.0.0:4001
@@ -16,14 +17,26 @@ services:
       - -raft-snap=20
       - -raft-snap-int=500ms
       - -raft-snap-wal-size=32768
-      - -raft-heartbeat-timeout=300ms
-      - -raft-election-timeout=300ms
+      - -raft-heartbeat-timeout=500ms
+      - -raft-election-timeout=500ms
       - -raft-commit-timeout=25ms
       - /rqlite/file/data
     volumes:
       - rqlite1_data:/rqlite/file
     ports:
       - "4001:4001"
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+          pids: 192
+    labels:
+      savescum.resources: "true"
+      savescum.resources.interval_ms: "500"
+      savescum.resources.max_fd_growth: "96"
+      savescum.resources.max_thread_growth: "64"
+      savescum.resources.max_rss_growth_mib: "128"
 
   rqlite2:
     image: rqlite/rqlite:latest
@@ -31,6 +44,7 @@ services:
     entrypoint: ["/bin/rqlited"]
     environment:
       GOMAXPROCS: "1"
+      GOMEMLIMIT: "192MiB"
     command:
       - -node-id=rqlite2
       - -http-addr=0.0.0.0:4001
@@ -43,8 +57,8 @@ services:
       - -raft-snap=20
       - -raft-snap-int=500ms
       - -raft-snap-wal-size=32768
-      - -raft-heartbeat-timeout=300ms
-      - -raft-election-timeout=300ms
+      - -raft-heartbeat-timeout=500ms
+      - -raft-election-timeout=500ms
       - -raft-commit-timeout=25ms
       - /rqlite/file/data
     depends_on:
@@ -52,6 +66,18 @@ services:
         condition: service_started
     volumes:
       - rqlite2_data:/rqlite/file
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+          pids: 192
+    labels:
+      savescum.resources: "true"
+      savescum.resources.interval_ms: "500"
+      savescum.resources.max_fd_growth: "96"
+      savescum.resources.max_thread_growth: "64"
+      savescum.resources.max_rss_growth_mib: "128"
 
   rqlite3:
     image: rqlite/rqlite:latest
@@ -59,6 +85,7 @@ services:
     entrypoint: ["/bin/rqlited"]
     environment:
       GOMAXPROCS: "1"
+      GOMEMLIMIT: "192MiB"
     command:
       - -node-id=rqlite3
       - -http-addr=0.0.0.0:4001
@@ -71,8 +98,8 @@ services:
       - -raft-snap=20
       - -raft-snap-int=500ms
       - -raft-snap-wal-size=32768
-      - -raft-heartbeat-timeout=300ms
-      - -raft-election-timeout=300ms
+      - -raft-heartbeat-timeout=500ms
+      - -raft-election-timeout=500ms
       - -raft-commit-timeout=25ms
       - /rqlite/file/data
     depends_on:
@@ -80,6 +107,18 @@ services:
         condition: service_started
     volumes:
       - rqlite3_data:/rqlite/file
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+          pids: 192
+    labels:
+      savescum.resources: "true"
+      savescum.resources.interval_ms: "500"
+      savescum.resources.max_fd_growth: "96"
+      savescum.resources.max_thread_growth: "64"
+      savescum.resources.max_rss_growth_mib: "128"
 
   driver:
     build:
@@ -94,6 +133,12 @@ services:
         condition: service_started
       rqlite3:
         condition: service_started
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+          pids: 128
     labels:
       savescum.role: driver
       savescum.setup_complete: manual
@@ -102,13 +147,21 @@ services:
       savescum.faults.min_interval_ms: "300"
       savescum.faults.max_interval_ms: "900"
       savescum.faults.restart_delay_ms: "200"
+      savescum.faults.sigterm_grace_ms: "4000"
       savescum.faults.clock_jump_min_ms: "2000"
       savescum.faults.clock_jump_max_ms: "15000"
       savescum.faults.power_loss_mode: "mixed"
       savescum.faults.power_loss_volume_mib: "64"
+      savescum.faults.power_loss_sync_on_setup_complete: "true"
       savescum.faults.swarm: "true"
 
 volumes:
-  rqlite1_data: {}
-  rqlite2_data: {}
-  rqlite3_data: {}
+  rqlite1_data:
+    labels:
+      savescum.volume_mib: "48"
+  rqlite2_data:
+    labels:
+      savescum.volume_mib: "48"
+  rqlite3_data:
+    labels:
+      savescum.volume_mib: "48"
