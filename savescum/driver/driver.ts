@@ -1,4 +1,4 @@
-import * as sdk from "./savescum.ts";
+import * as sdk from "@jakubsokolowski/savescum";
 
 const NODES = (
   process.env.RQLITE_NODES ?? "http://rqlite1:4001,http://rqlite2:4001,http://rqlite3:4001"
