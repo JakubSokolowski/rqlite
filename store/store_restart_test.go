@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/raft"
 	command "github.com/rqlite/rqlite/v10/command/proto"
 	"github.com/rqlite/rqlite/v10/internal/fsutil"
 	"github.com/rqlite/rqlite/v10/internal/rsum"
@@ -752,5 +753,166 @@ func Test_Store_RestoreSnapshotAheadOfDB(t *testing.T) {
 	}
 	if exp, got := uint64(0), s.numSnapshotsSkipped.Load(); exp != got {
 		t.Fatalf("expected snapshot skipped count to be %d, got %d", exp, got)
+	}
+}
+
+// Test_Store_Open_CleanSnapshotCRCMismatch_FullRestore verifies that a CRC32
+// mismatch during clean-snapshot verification on startup falls back cleanly to
+// a full restore from the Snapshot Store instead of aborting the process.
+func Test_Store_Open_CleanSnapshotCRCMismatch_FullRestore(t *testing.T) {
+	s, ln := mustNewStore(t)
+	defer ln.Close()
+	if err := s.Open(); err != nil {
+		t.Fatalf("failed to open single-node store: %s", err.Error())
+	}
+	if err := s.Bootstrap(NewServer(s.ID(), s.Addr(), true)); err != nil {
+		t.Fatalf("failed to bootstrap single-node store: %s", err.Error())
+	}
+	if _, err := s.WaitForLeader(10 * time.Second); err != nil {
+		t.Fatalf("Error waiting for leader: %s", err)
+	}
+	mustExecute(t, s, []string{
+		`CREATE TABLE foo (id INTEGER NOT NULL PRIMARY KEY, name TEXT)`,
+		`INSERT INTO foo(id, name) VALUES(1, "fiona")`,
+	})
+	if err := s.Close(true); err != nil {
+		t.Fatalf("failed to close single-node store: %s", err.Error())
+	}
+
+	// Corrupt the CRC32 in clean_snapshot without changing ModTime/Size/Index/Term.
+	fp := &FileFingerprint{}
+	if err := fp.ReadFromFile(s.cleanSnapshotPath); err != nil {
+		t.Fatalf("failed to read clean snapshot fingerprint: %s", err.Error())
+	}
+	fp.CRC32 ^= 0xFFFFFFFF
+	if err := fp.WriteToFile(s.cleanSnapshotPath); err != nil {
+		t.Fatalf("failed to write corrupted clean snapshot fingerprint: %s", err.Error())
+	}
+
+	// Re-open without crcBadHandler: must fall back to full restore rather than exiting.
+	if err := s.Open(); err != nil {
+		t.Fatalf("failed to re-open single-node store: %s", err.Error())
+	}
+	defer s.Close(true)
+	if _, err := s.WaitForLeader(10 * time.Second); err != nil {
+		t.Fatalf("Error waiting for leader: %s", err)
+	}
+	if exp, got := uint64(0), s.numSnapshotsSkipped.Load(); exp != got {
+		t.Fatalf("expected snapshot skipped count to be %d, got %d", exp, got)
+	}
+	qr := queryRequestFromString("SELECT name FROM foo WHERE id=1", false, false, false)
+	qr.Level = command.ConsistencyLevel_STRONG
+	r, _, _, err := s.Query(context.Background(), qr)
+	if err != nil {
+		t.Fatalf("failed to query restored store: %s", err.Error())
+	}
+	if exp, got := `[{"columns":["name"],"types":["text"],"values":[["fiona"]]}]`, asJSON(r); exp != got {
+		t.Fatalf("unexpected query result, exp %s, got %s", exp, got)
+	}
+}
+
+// Test_Store_RestoreWaitsForInFlightSnapshot verifies that fsmRestore waits for
+// an in-flight FSMSnapshot.Persist/Release to finish before deleting walStagingDir
+// or swapping the database file.
+func Test_Store_RestoreWaitsForInFlightSnapshot(t *testing.T) {
+	s, ln := mustNewStore(t)
+	defer ln.Close()
+	if err := s.Open(); err != nil {
+		t.Fatalf("failed to open single-node store: %s", err.Error())
+	}
+	defer s.Close(true)
+	if err := s.Bootstrap(NewServer(s.ID(), s.Addr(), true)); err != nil {
+		t.Fatalf("failed to bootstrap single-node store: %s", err.Error())
+	}
+	if _, err := s.WaitForLeader(10 * time.Second); err != nil {
+		t.Fatalf("Error waiting for leader: %s", err)
+	}
+	mustExecute(t, s, []string{
+		`CREATE TABLE foo (id INTEGER NOT NULL PRIMARY KEY, name TEXT)`,
+		`INSERT INTO foo(id, name) VALUES(1, "fiona")`,
+	})
+	// Take initial full snapshot so the next snapshot is incremental.
+	if err := s.Snapshot(0); err != nil {
+		t.Fatalf("failed to take full snapshot: %s", err.Error())
+	}
+	metas, err := s.snapshotStore.List()
+	if err != nil || len(metas) == 0 {
+		t.Fatalf("failed to list snapshots: %v", err)
+	}
+	restoreMeta, restoreRC, err := s.snapshotStore.Open(metas[0].ID)
+	if err != nil {
+		t.Fatalf("failed to open snapshot %s: %s", metas[0].ID, err.Error())
+	}
+
+	// Write more data so there is WAL data for an incremental snapshot.
+	mustExecute(t, s, []string{
+		`INSERT INTO foo(id, name) VALUES(2, "declan")`,
+	})
+
+	// Start an incremental fsmSnapshot directly; clean_snapshot must be removed
+	// before checkpointing and walStagingDir must be populated.
+	fsmSnap, err := s.fsmSnapshot()
+	if err != nil {
+		restoreRC.Close()
+		t.Fatalf("fsmSnapshot failed: %s", err.Error())
+	}
+	if fsutil.PathExists(s.cleanSnapshotPath) {
+		fsmSnap.Release()
+		restoreRC.Close()
+		t.Fatalf("expected clean_snapshot to be removed during incremental snapshot")
+	}
+	if !fsutil.DirExists(s.walStagingDir) {
+		fsmSnap.Release()
+		restoreRC.Close()
+		t.Fatalf("expected wal-staging directory to exist before Persist")
+	}
+
+	// Launch fsmRestore concurrently; it must block until fsmSnap.Release() runs,
+	// without deleting walStagingDir out from under Persist.
+	restoreErrCh := make(chan error, 1)
+	go func() {
+		restoreErrCh <- s.fsmRestore(restoreRC)
+	}()
+
+	select {
+	case err := <-restoreErrCh:
+		fsmSnap.Release()
+		t.Fatalf("fsmRestore returned prematurely while snapshot was in flight: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	if !fsutil.DirExists(s.walStagingDir) {
+		fsmSnap.Release()
+		t.Fatalf("wal-staging directory was deleted while snapshot was still in flight")
+	}
+
+	// Persist and release the incremental snapshot; this must succeed without ENOENT.
+	sink, err := s.snapshotStore.Create(
+		raft.SnapshotVersionMax,
+		restoreMeta.Index+1,
+		restoreMeta.Term,
+		restoreMeta.Configuration,
+		restoreMeta.ConfigurationIndex,
+		nil,
+	)
+	if err != nil {
+		fsmSnap.Release()
+		t.Fatalf("failed to create snapshot sink: %s", err.Error())
+	}
+	if err := fsmSnap.Persist(sink); err != nil {
+		sink.Cancel()
+		fsmSnap.Release()
+		t.Fatalf("failed to persist incremental snapshot: %s", err.Error())
+	}
+	fsmSnap.Release()
+
+	// Now fsmRestore must complete cleanly.
+	select {
+	case err := <-restoreErrCh:
+		if err != nil {
+			t.Fatalf("fsmRestore failed after snapshot release: %s", err.Error())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for fsmRestore to complete after snapshot release")
 	}
 }

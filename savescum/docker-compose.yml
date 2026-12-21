@@ -2,7 +2,9 @@ name: rqlite-hunt
 
 services:
   rqlite1:
-    image: rqlite/rqlite:latest
+    build:
+      context: ..
+      dockerfile: savescum/Dockerfile
     user: "0:0"
     entrypoint: ["/bin/rqlited"]
     environment:
@@ -39,7 +41,9 @@ services:
       savescum.resources.max_rss_growth_mib: "128"
 
   rqlite2:
-    image: rqlite/rqlite:latest
+    build:
+      context: ..
+      dockerfile: savescum/Dockerfile
     user: "0:0"
     entrypoint: ["/bin/rqlited"]
     environment:
@@ -80,7 +84,9 @@ services:
       savescum.resources.max_rss_growth_mib: "128"
 
   rqlite3:
-    image: rqlite/rqlite:latest
+    build:
+      context: ..
+      dockerfile: savescum/Dockerfile
     user: "0:0"
     entrypoint: ["/bin/rqlited"]
     environment:
