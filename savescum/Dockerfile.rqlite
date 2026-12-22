@@ -1,0 +1,28 @@
+FROM golang:alpine AS builder
+
+RUN apk add --no-cache \
+    gcc \
+    linux-headers \
+    musl-dev
+
+WORKDIR /app
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+
+ENV CGO_ENABLED=1
+RUN go build -ldflags="-w -s -X github.com/rqlite/rqlite/v10/cmd.CompilerCommand=musl-gcc" -o /app/rqlited ./cmd/rqlited/.
+
+FROM alpine:latest
+
+RUN addgroup -g 1000 rqlite && \
+    adduser -u 1000 -G rqlite -D rqlite && \
+    mkdir -p /rqlite/file && \
+    chown -R rqlite:rqlite /rqlite/file
+
+COPY --from=builder /app/rqlited /bin/rqlited
+
+VOLUME /rqlite/file
+EXPOSE 4001 4002
+USER rqlite
+ENTRYPOINT ["/bin/rqlited"]
