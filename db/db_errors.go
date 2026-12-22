@@ -124,6 +124,36 @@ func classifyError(err error) error {
 	return err
 }
 
+// checkpointFatalErrorCodes identifies SQLite errors during WAL checkpointing
+// that indicate storage failure or corruption (as opposed to lock contention,
+// which is retryable).
+var checkpointFatalErrorCodes = map[sqlite3.ErrNo]struct{}{
+	sqlite3.ErrFull:     {},
+	sqlite3.ErrIoErr:    {},
+	sqlite3.ErrCorrupt:  {},
+	sqlite3.ErrNotADB:   {},
+	sqlite3.ErrCantOpen: {},
+	sqlite3.ErrPerm:     {},
+	sqlite3.ErrReadonly: {},
+	sqlite3.ErrNoLFS:    {},
+	sqlite3.ErrInternal: {},
+}
+
+// classifyCheckpointError wraps storage/corruption SQLite failures from WAL
+// checkpointing in *FatalError while leaving contention errors retryable.
+func classifyCheckpointError(err error) error {
+	if err == nil || isFatalError(err) {
+		return err
+	}
+	var sqliteErr sqlite3.Error
+	if errors.As(err, &sqliteErr) {
+		if _, ok := checkpointFatalErrorCodes[sqliteErr.Code]; ok {
+			return &FatalError{err: err}
+		}
+	}
+	return err
+}
+
 func isFatalError(err error) bool {
 	var fatal *FatalError
 	return errors.As(err, &fatal)

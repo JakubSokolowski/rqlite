@@ -691,52 +691,36 @@ func (s *Store) Open() (retErr error) {
 			return nil
 		}
 
-		// The SQLite file is probably OK, so let's proceed. However we need to
-		// verify its checksum matches what we recorded at snapshot time. This is done
-		// asynchronously so as not to block startup. Writes will go into the WAL in
-		// the meantime. We must also block snapshotting until this check is complete
-		// so the main SQLite file is not touched during the CRC32 calculation. If
-		// the checksum fails to match, we log and exit, as this indicates a serious
-		// data integrity issue. If we're running in a cluster, the cluster should
-		// provide the fault tolerance.
-		if err := s.snapshotCAS.Begin("check-clean-snapshot"); err != nil {
-			return err
-		}
-		go func() {
-			cleanupAndExit := func(msg string) {
-				s.logger.Print(msg)
-				fsutil.Remove(s.cleanSnapshotPath)
-				s.logger.Fatal("removed clean snapshot marker file. Aborting now, but restarting is safe and can be attempted")
-			}
-
-			// Whatever happens, unblock snapshotting. This is critical because we
-			// locked snapshotting before this goroutine launched.
-			defer s.snapshotCAS.End()
-			if fp.CRC32 == 0 {
-				return
-			}
+		// Verify the SQLite file's CRC32 checksum synchronously before skipping
+		// snapshot restore. If the checksum fails to match (e.g., due to prior
+		// storage writeback failure), fall back cleanly to a full restore from
+		// the Snapshot Store rather than opening a potentially corrupt database
+		// and aborting asynchronously.
+		if fp.CRC32 != 0 {
 			sum, dur, err := rsum.CRC32WithTiming(s.dbPath)
 			if err != nil {
-				cleanupAndExit(fmt.Sprintf("failed to calculate CRC32 of database file during clean snapshot check: %s", err))
+				s.logger.Printf("failed to calculate CRC32 of database file during clean snapshot check (%s), full restore needed", err)
+				return nil
 			}
 			if sum != fp.CRC32 {
 				if s.crcBadHandler != nil {
 					// This is a path for test-coverage reasons only.
 					s.crcBadHandler(fp.CRC32, sum)
-					return
 				}
 				// Fall back to the older IEEE CRC32 format to check for upgrading from v9.
 				s.logger.Println("falling back to IEEE CRC32 calculation for clean snapshot check")
 				sum, err = rsum.CRC32IEEE(s.dbPath)
 				if err != nil {
-					cleanupAndExit(fmt.Sprintf("failed to calculate IEEE CRC32 of database file during clean snapshot check: %s", err))
+					s.logger.Printf("failed to calculate IEEE CRC32 of database file during clean snapshot check (%s), full restore needed", err)
+					return nil
 				}
 				if sum != fp.CRC32 {
-					cleanupAndExit("CRC32 checksum mismatch during clean snapshot check")
+					s.logger.Printf("CRC32 checksum mismatch during clean snapshot check, full restore needed")
+					return nil
 				}
 			}
 			s.logger.Printf("clean snapshot check CRC32 matched, calculation took %s", dur)
-		}()
+		}
 
 		s.logger.Printf("detected successful prior snapshot operation, skipping restore")
 		raftConfig.NoSnapshotRestoreOnStart = true
@@ -1031,11 +1015,6 @@ func (s *Store) Close(wait bool) (retErr error) {
 		s.logger.Println("snapshot-on-close took ", time.Since(startT))
 	}
 
-	if err := s.snapshotCAS.BeginWithRetry("close", 10*time.Second, 10*time.Millisecond); err != nil {
-		return err
-	}
-	defer s.snapshotCAS.End()
-
 	s.dechunkManager.Close()
 
 	close(s.observerClose)
@@ -1053,6 +1032,11 @@ func (s *Store) Close(wait bool) (retErr error) {
 	if err := s.raftTn.Close(); err != nil {
 		return err
 	}
+
+	if err := s.snapshotCAS.BeginWithRetry("close", 10*time.Second, 10*time.Millisecond); err != nil {
+		return err
+	}
+	defer s.snapshotCAS.End()
 
 	// Stop the snapshot store reaper goroutine now that Raft is down.
 	if err := s.snapshotStore.Close(); err != nil {
@@ -2686,7 +2670,16 @@ func (s *Store) fsmSnapshot() (fSnap raft.FSMSnapshot, retErr error) {
 	if err := s.snapshotCAS.Begin("snapshot"); err != nil {
 		return nil, err
 	}
-	defer s.snapshotCAS.End()
+	var releaseCASOnce sync.Once
+	endCAS := func() {
+		releaseCASOnce.Do(s.snapshotCAS.End)
+	}
+	releaseCAS := true
+	defer func() {
+		if releaseCAS {
+			endCAS()
+		}
+	}()
 
 	// We want to guarantee that any snapshot results in a fully-sync'ed to disk
 	// SQLite database. This allows us to assume that the database file on disk is
@@ -2762,7 +2755,11 @@ func (s *Store) fsmSnapshot() (fSnap raft.FSMSnapshot, retErr error) {
 		if err != nil {
 			return err
 		}
-		return s.createSnapshotFingerprint(index, term)
+		if err := s.createSnapshotFingerprint(index, term); err != nil {
+			return err
+		}
+		endCAS()
+		return nil
 	}
 	if dueNext.IsFull() {
 		// We need to start the snapshotting process over again, starting with a full copy of the SQLite
@@ -2781,6 +2778,11 @@ func (s *Store) fsmSnapshot() (fSnap raft.FSMSnapshot, retErr error) {
 			return nil, err
 		}
 		if meta, _, err := s.checkpointer.Checkpoint(nil, truncateTimeout); err != nil {
+			var fatalErr *sql.FatalError
+			if errors.As(err, &fatalErr) {
+				_ = fsutil.Remove(s.cleanSnapshotPath)
+				s.logger.Fatalf("fatal error checkpointing database for full snapshot - aborting to prevent corruption: %s", err)
+			}
 			return nil, fmt.Errorf("checkpoint failed during full snapshot: %w", err)
 		} else if !meta.Success() {
 			s.numFullSnapshotsMetaFail.Add(1)
@@ -2822,7 +2824,20 @@ func (s *Store) fsmSnapshot() (fSnap raft.FSMSnapshot, retErr error) {
 		}
 		defer walWriter.Cancel() // Noop if already closed, but ensures cleanup on error paths.
 
+		// Remove clean_snapshot before checkpointing mutates db.sqlite so that
+		// any crash or failed checkpoint cannot fast-restart against a modified
+		// database file. createSnapshotFingerprint recreates it once Persist succeeds.
+		if err := fsutil.Remove(s.cleanSnapshotPath); err != nil {
+			return nil, fmt.Errorf("failed to remove clean snapshot file before incremental checkpoint: %w", err)
+		}
+
 		if meta, _, err := s.checkpointer.Checkpoint(walWriter, truncateTimeout); err != nil {
+			var fatalErr *sql.FatalError
+			if errors.As(err, &fatalErr) {
+				walWriter.Cancel()
+				_ = fsutil.Remove(s.cleanSnapshotPath)
+				s.logger.Fatalf("fatal error checkpointing database for incremental snapshot - aborting to prevent corruption: %s", err)
+			}
 			var re sql.RetryableError
 			if errors.As(err, &re) && !re.Retryable() {
 				// A non-retryable error at this point means the underlying system is in a state
@@ -2872,6 +2887,7 @@ func (s *Store) fsmSnapshot() (fSnap raft.FSMSnapshot, retErr error) {
 		FSMSnapshot: fsmSnapshot,
 		Finalizer:   finalizer,
 		OnRelease: func(invoked, succeeded bool) {
+			defer endCAS()
 			if !invoked {
 				s.logger.Printf("persisting %s snapshot was not invoked on node ID %s", dueNext, s.raftID)
 				// The WAL staging directory, if it has anything, will not have changed, so the WAL files
@@ -2897,6 +2913,7 @@ func (s *Store) fsmSnapshot() (fSnap raft.FSMSnapshot, retErr error) {
 		s.logger.Printf("%s snapshot created in %s on node ID %s", dueNext, dur, s.raftID)
 		fs.logger = s.logger
 	}
+	releaseCAS = false
 	return &fs, nil
 }
 
@@ -2948,6 +2965,14 @@ func (s *Store) fsmRestore(rc io.ReadCloser) (retErr error) {
 	if err != nil {
 		return fmt.Errorf("failed to get streamed snapshot index and term: %s", err)
 	}
+
+	// Serialize against any in-flight snapshot Persist (which may still be
+	// moving wal-staging or writing clean_snapshot) now that rc is closed and
+	// the snapshot store read lock has been released.
+	if err := s.snapshotCAS.BeginWithRetry("restore", 30*time.Second, 10*time.Millisecond); err != nil {
+		return fmt.Errorf("failed to acquire snapshot CAS for restore: %w", err)
+	}
+	defer s.snapshotCAS.End()
 
 	// Any existing SQLite file is about to be invalid, so mark that we can't
 	// fast-restart with it. Any WAL left staged by an earlier failed incremental

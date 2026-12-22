@@ -571,6 +571,26 @@ func Test_Store_RestoreNoCleanSnapshot_CRCBad(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatalf("timed out waiting for CRC bad handler to be invoked")
 	}
+
+	// Verify the node fell back to a full restore rather than aborting.
+	if s.numSnapshotsStart.Load() != 1 {
+		t.Fatalf("expected snapshot start count to be 1, got %d", s.numSnapshotsStart.Load())
+	}
+	if s.numSnapshotsSkipped.Load() != 0 {
+		t.Fatalf("expected snapshot skipped count to be 0, got %d", s.numSnapshotsSkipped.Load())
+	}
+	if _, err := s.WaitForLeader(10 * time.Second); err != nil {
+		t.Fatalf("Error waiting for leader after CRC fallback restore: %s", err)
+	}
+	qr := queryRequestFromString("SELECT * FROM foo", false, false, false)
+	qr.Level = command.ConsistencyLevel_STRONG
+	r, _, _, err := s.Query(context.Background(), qr)
+	if err != nil {
+		t.Fatalf("failed to query after CRC fallback restore: %s", err.Error())
+	}
+	if exp, got := `[{"columns":["id","name"],"types":["integer","text"]}]`, asJSON(r); exp != got {
+		t.Fatalf("unexpected results for query after CRC fallback restore\nexp: %s\ngot: %s", exp, got)
+	}
 }
 
 // Test_Store_Restore_NoSnapshotOnClose tests that when no snapshot takes place

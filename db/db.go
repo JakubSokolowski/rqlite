@@ -574,7 +574,7 @@ func (db *DB) CheckpointTruncateWithTimeout(dur time.Duration) (err error) {
 
 	meta, err := conn.Checkpoint(CheckpointTruncate)
 	if err != nil {
-		return fmt.Errorf("error checkpointing WAL: %s", err.Error())
+		return fmt.Errorf("error checkpointing WAL: %w", classifyCheckpointError(err))
 	}
 	if !meta.Success() {
 		return fmt.Errorf("checkpoint did not complete within %s", dur)
@@ -639,7 +639,7 @@ func (db *DB) CheckpointWithTimeout(mode CheckpointMode, dur time.Duration) (met
 
 	meta, err = conn.Checkpoint(mode)
 	if err != nil {
-		return nil, fmt.Errorf("error checkpointing WAL: %s", err.Error())
+		return nil, fmt.Errorf("error checkpointing WAL: %w", classifyCheckpointError(err))
 	}
 	stats.Add(numCheckpointedMoves, int64(meta.Moved))
 	return meta, nil

@@ -147,6 +147,97 @@ func Test_SingleNodeSnapshot(t *testing.T) {
 	}
 }
 
+func Test_Store_FSMRestoreSerializesWithInFlightSnapshot(t *testing.T) {
+	s, ln := mustNewStore(t)
+	defer ln.Close()
+
+	if err := s.Open(); err != nil {
+		t.Fatalf("failed to open single-node store: %s", err.Error())
+	}
+	defer s.Close(true)
+	if err := s.Bootstrap(NewServer(s.ID(), s.Addr(), true)); err != nil {
+		t.Fatalf("failed to bootstrap single-node store: %s", err.Error())
+	}
+	if _, err := s.WaitForLeader(10 * time.Second); err != nil {
+		t.Fatalf("Error waiting for leader: %s", err)
+	}
+
+	mustExecute(t, s, []string{
+		`CREATE TABLE foo (id INTEGER NOT NULL PRIMARY KEY, name TEXT)`,
+		`INSERT INTO foo(id, name) VALUES(1, "fiona")`,
+	})
+	if err := s.Snapshot(0); err != nil {
+		t.Fatalf("failed to take initial full snapshot: %s", err.Error())
+	}
+
+	// Capture a valid snapshot stream to feed into fsm.Restore later.
+	snaps, err := s.snapshotStore.List()
+	if err != nil || len(snaps) == 0 {
+		t.Fatalf("failed to list snapshots: %v (len=%d)", err, len(snaps))
+	}
+	_, rc, err := s.snapshotStore.Open(snaps[0].ID)
+	if err != nil {
+		t.Fatalf("failed to open snapshot: %s", err.Error())
+	}
+
+	// Perform a write so the next snapshot is incremental and populates wal-staging.
+	mustExecute(t, s, []string{`INSERT INTO foo(id, name) VALUES(2, "declan")`})
+
+	fsm := NewFSM(s)
+	incSnap, err := fsm.Snapshot()
+	if err != nil {
+		rc.Close()
+		t.Fatalf("failed to create incremental snapshot: %s", err.Error())
+	}
+	if !fsutil.DirExists(s.walStagingDir) {
+		incSnap.Release()
+		rc.Close()
+		t.Fatalf("expected wal-staging directory to exist before Persist")
+	}
+
+	// Start a concurrent Restore while the incremental snapshot has not yet
+	// persisted. It must wait for the in-flight snapshot rather than deleting
+	// wal-staging out from under it.
+	restoreDone := make(chan error, 1)
+	go func() {
+		restoreDone <- fsm.Restore(rc)
+	}()
+
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case err := <-restoreDone:
+		incSnap.Release()
+		t.Fatalf("restore completed before in-flight snapshot finished (err=%v)", err)
+	default:
+	}
+	if !fsutil.DirExists(s.walStagingDir) {
+		incSnap.Release()
+		t.Fatalf("wal-staging was removed while incremental snapshot was still in flight")
+	}
+
+	// Persist and release the incremental snapshot via the real snapshot store.
+	sink, err := s.snapshotStore.Create(raft.SnapshotVersionMax, 100, 2, raft.Configuration{}, 1, nil)
+	if err != nil {
+		incSnap.Release()
+		t.Fatalf("failed to create snapshot sink: %s", err.Error())
+	}
+	if err := incSnap.Persist(sink); err != nil {
+		incSnap.Release()
+		t.Fatalf("failed to persist incremental snapshot: %s", err.Error())
+	}
+	incSnap.Release()
+
+	// Restore should now complete cleanly.
+	select {
+	case err := <-restoreDone:
+		if err != nil {
+			t.Fatalf("concurrent restore failed: %s", err.Error())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for concurrent restore to finish")
+	}
+}
+
 func Test_SingleNodeUserSnapshot_CAS(t *testing.T) {
 	s, ln := mustNewStore(t)
 	defer ln.Close()

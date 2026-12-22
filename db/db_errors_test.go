@@ -490,3 +490,26 @@ func Test_DBErrors_StructuredErrors(t *testing.T) {
 		t.Fatalf("expected no structured error, got %v", results[0].GetE().GetErrorV2())
 	}
 }
+
+func Test_DBErrors_ClassifyCheckpointError(t *testing.T) {
+	for _, code := range []sqlite3.ErrNo{
+		sqlite3.ErrIoErr,
+		sqlite3.ErrFull,
+		sqlite3.ErrCorrupt,
+		sqlite3.ErrNotADB,
+		sqlite3.ErrReadonly,
+	} {
+		err := classifyCheckpointError(sqlite3.Error{Code: code})
+		mustBeFatalSQLiteError(t, err, code)
+	}
+
+	for _, code := range []sqlite3.ErrNo{
+		sqlite3.ErrBusy,
+		sqlite3.ErrLocked,
+	} {
+		err := classifyCheckpointError(sqlite3.Error{Code: code})
+		if isFatalError(err) {
+			t.Fatalf("expected SQLite code %d not to be fatal for checkpoint, got %T", code, err)
+		}
+	}
+}
