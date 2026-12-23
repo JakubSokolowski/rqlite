@@ -1,0 +1,999 @@
+package db
+
+import (
+	"bytes"
+	"compress/gzip"
+	"database/sql"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/rqlite/go-sqlite3"
+	"github.com/rqlite/rqlite/v10/internal/fsutil"
+	"github.com/rqlite/rqlite/v10/internal/random"
+)
+
+func Test_DumpTablesReq(t *testing.T) {
+	req := DumpTablesReq("foo")
+	if req.Transaction {
+		t.Fatalf("DumpTablesReq set transaction flag")
+	}
+}
+
+func Test_IsDisallowedPragmas(t *testing.T) {
+	tests := []string{
+		"   PRAGMA JOURNAL_MODE=",
+		"PRAGMA JOURNAL_MODE=",
+
+		"pragma journal_mode=",
+		"PRAGMA journal_mode=",
+		"PRAGMA journal_mode = ",
+		"PRAGMA journal_mode  =",
+		"PRAGMA journal_mode=WAL",
+		"PRAGMA  journal_mode=",
+		"PRAGMA schema.journal_mode=",
+		"PRAGMA main.journal_mode=",
+
+		"PRAGMA wal_autocheckpoint=1",
+		"PRAGMA wal_autocheckpoint = 1000",
+		"PRAGMA  wal_autocheckpoint=",
+
+		"PRAGMA  wal_checkpoint(OFF)",
+		"PRAGMA  wal_checkpoint (FULL)",
+		"PRAGMA main.wal_checkpoint(TRUNCATE)",
+		"PRAGMA wal_checkpoint",
+		"PRAGMA wal_checkpoint   ",
+		"PRAGMA main.wal_checkpoint",
+		"PRAGMA wal_checkpoint=",
+		"PRAGMA wal_checkpoint = FULL",
+
+		"PRAGMA synchronous=",
+		"PRAGMA synchronous = ",
+		"PRAGMA Synchronous = ",
+		"PRAGMA synchronous  =",
+		"PRAGMA  synchronous=OFF",
+		"PRAGMA main.synchronous=OFF",
+
+		"PRAGMA query_only=",
+		"PRAGMA query_only = ",
+		"PRAGMA query_only = true",
+		"PRAGMA query_only = false",
+		"PRAGMA query_only=false",
+		"PRAGMA QUERY_ONLY=false",
+
+		// Tabs and mixed-case schema qualifiers.
+		"\tPRAGMA\tjournal_mode\t=\tWAL",
+		"PRAGMA MAIN.synchronous=OFF",
+		"PRAGMA journal_mode(DELETE)",
+		"PRAGMA synchronous(OFF)",
+		"PRAGMA query_only(false)",
+		"PRAGMA wal_autocheckpoint(1)",
+		"/* leading comment */ PRAGMA wal_checkpoint",
+		"PRAGMA/* comment */main /* comment */ . [wal_checkpoint]",
+		"PRAGMA 'synchronous' /* comment */ (OFF)",
+		"PRAGMA `query_only` (false)",
+		`PRAGMA "main" . "journal_mode" = DELETE`,
+		"SELECT 1; PRAGMA wal_checkpoint",
+		"PRAGMA cache_size=1000; PRAGMA wal_autocheckpoint(1)",
+		"; ; -- comment\n PRAGMA wal_checkpoint",
+	}
+
+	for _, s := range tests {
+		if !IsBreakingPragma(s) {
+			t.Fatalf(`"%s" is marked as non-breaking`, s)
+		}
+	}
+}
+
+func Test_AllowedPragmas(t *testing.T) {
+	tests := []string{
+		"X   PRAGMA JOURNAL_MODE=",
+		"FOREIGN KEYS",
+		"foreign keys",
+		"optimize",
+		"FOO PRAGMA main.synchronous=OFF",
+		`SELECT * FROM foo WHERE s="PRAGMA wal_autocheckpoint = 1000"`,
+
+		// Query forms without '=' are not breaking.
+		"PRAGMA journal_mode",
+		"PRAGMA synchronous",
+		"PRAGMA query_only",
+		"PRAGMA main.query_only",
+		"PRAGMA wal_autocheckpoint",
+
+		// Other pragmas are not breaking.
+		"PRAGMA cache_size = 10000",
+		"PRAGMA cache_size(10000)",
+		"PRAGMA main . [wal_autocheckpoint]",
+		"-- PRAGMA wal_checkpoint\nSELECT 1",
+		"/* PRAGMA wal_checkpoint; */ SELECT 1",
+		"SELECT 'text; PRAGMA wal_checkpoint'",
+		"SELECT 'text''; PRAGMA wal_checkpoint'",
+		`SELECT "text""; PRAGMA wal_checkpoint"`,
+		"SELECT `text``; PRAGMA wal_checkpoint`",
+		"SELECT [text; PRAGMA wal_checkpoint]",
+		"SELECT 1; -- PRAGMA wal_checkpoint",
+		"SELECT 1; /* PRAGMA wal_checkpoint */",
+		"PRAGMA user_version; SELECT 'PRAGMA wal_checkpoint'",
+		"EXPLAIN SELECT 'PRAGMA wal_checkpoint'",
+		"EXPLAIN QUERY PLAN SELECT 'PRAGMA wal_checkpoint'",
+		"PRAGMA 'wal_checkpoint''other'",
+		`PRAGMA "wal_checkpoint""other"`,
+		"PRAGMA [wal_checkpoint; other]",
+		"PRAGMA wal_autocheckpoint$other=1",
+		"PRAGMA wal_autocheckpointé=1",
+
+		// Name boundaries: a breaking name that is only a prefix of the
+		// actual pragma name must not match.
+		"PRAGMA wal_checkpoint2",
+		"PRAGMA journal_mode2=X",
+		"PRAGMA journal_mode2",
+		"PRAGMA query_onlyx=1",
+		"PRAGMA synchronous2=OFF",
+		"PRAGMA wal_autocheckpoint2=1",
+
+		// Malformed or incomplete statements.
+		"",
+		"   ",
+		"PRAGMA",
+		"PRAGMA ",
+		"PRAGMAjournal_mode=1",
+		"PRAGMA schema",
+		"PRAGMA schema.",
+		"PRAGMA .journal_mode=1",
+		"PRAGMA main..journal_mode=1",
+		"  PRAGMA journal-mode=1",
+	}
+
+	for _, s := range tests {
+		if IsBreakingPragma(s) {
+			t.Fatalf(`"%s" is marked as breaking`, s)
+		}
+	}
+}
+
+func Test_IsBreakingPragma_CheckpointAssignments(t *testing.T) {
+	for _, stmt := range []string{
+		"PRAGMA wal_autocheckpoint(1)",
+		"PRAGMA wal_autocheckpoint = 1",
+		"/* comment */ PRAGMA wal_autocheckpoint(1)",
+		"-- comment\n PRAGMA wal_autocheckpoint(1)",
+		"PRAGMA/* comment */wal_autocheckpoint/* comment */(1)",
+		`PRAGMA "wal_autocheckpoint"(1)`,
+		"PRAGMA 'wal_autocheckpoint'(1)",
+		"PRAGMA `wal_autocheckpoint`(1)",
+		"PRAGMA[wal_autocheckpoint](1)",
+		`PRAGMA "main" /* comment */ . [wal_autocheckpoint](1)`,
+		"SELECT '; not a statement'; PRAGMA wal_autocheckpoint(1)",
+		"EXPLAIN PRAGMA wal_autocheckpoint(1)",
+		"EXPLAIN QUERY PLAN PRAGMA wal_autocheckpoint(1)",
+		"\ufeffPRAGMA wal_autocheckpoint(1)",
+	} {
+		t.Run(stmt, func(t *testing.T) {
+			db, err := Open(filepath.Join(t.TempDir(), "test.db"), false, true)
+			if err != nil {
+				t.Fatalf("failed to open database: %v", err)
+			}
+			defer db.Close()
+			mustExecute(db, stmt)
+			setting, err := db.GetCheckpointing()
+			if err != nil {
+				t.Fatalf("failed to read checkpoint setting: %v", err)
+			}
+			if setting != 1 {
+				t.Fatalf("expected statement to enable checkpointing, got %d", setting)
+			}
+			if !IsBreakingPragma(stmt) {
+				t.Fatal("statement changes checkpointing but is allowed")
+			}
+		})
+	}
+}
+
+func Test_ParseHex(t *testing.T) {
+	tests := []struct {
+		name string
+		hex  string
+		want []byte
+		err  bool
+	}{
+		{
+			name: "empty",
+			hex:  ``,
+			err:  true,
+		},
+		{
+			name: "just x",
+			hex:  `X`,
+			err:  true,
+		},
+		{
+			name: "just small x",
+			hex:  `x`,
+			err:  true,
+		},
+		{
+			name: "no leading X",
+			hex:  `DEADBEEF`,
+			err:  true,
+		},
+		{
+			name: "no leading quote",
+			hex:  `XDEADBEEF'`,
+			err:  true,
+		},
+		{
+			name: "no trailing quote",
+			hex:  `X'DEADBEEF`,
+			err:  true,
+		},
+		{
+			name: "no value",
+			hex:  `X''`,
+			want: []byte{},
+		},
+		{
+			name: "odd length hex string",
+			hex:  `X'1'`,
+			err:  true,
+		},
+		{
+			name: "double quotes",
+			hex:  `X"FF"`,
+			err:  true,
+		},
+		{
+			name: "simple value",
+			hex:  `X'FF'`,
+			want: []byte{0xFF},
+		},
+		{
+			name: "long value",
+			hex:  `X'DEADBEEFABCDEF1234'`,
+			want: []byte{0xDE, 0xAD, 0xBE, 0xEF, 0xAB, 0xCD, 0xEF, 0x12, 0x34},
+		},
+		{
+			name: "long value small hex characters",
+			hex:  `X'deadbeefabcdef1234'`,
+			want: []byte{0xDE, 0xAD, 0xBE, 0xEF, 0xAB, 0xCD, 0xEF, 0x12, 0x34},
+		},
+		{
+			name: "long value invalid hex character",
+			hex:  `X'deadVeefabcdef1234'`,
+			err:  true,
+		},
+		{
+			name: "long value with gaps",
+			hex:  `X'DE ADBEEFABCDEF1234'`,
+			err:  true,
+		},
+		{
+			name: "long value with small leading x",
+			hex:  `x'DEADBEEFABCDEF1234'`,
+			want: []byte{0xDE, 0xAD, 0xBE, 0xEF, 0xAB, 0xCD, 0xEF, 0x12, 0x34},
+		},
+		{
+			name: "long value with small leading x and whitespace",
+			hex:  ` x'DEADBEEFABCDEF1234'  `,
+			want: []byte{0xDE, 0xAD, 0xBE, 0xEF, 0xAB, 0xCD, 0xEF, 0x12, 0x34},
+		},
+		{
+			name: "long value with small leading x bad whitespace",
+			hex:  ` x 'DEADBEEFABCDEF1234'  `,
+			err:  true,
+		},
+	}
+
+	for _, test := range tests {
+		got, err := ParseHex(test.hex)
+		if test.err {
+			if err == nil {
+				t.Fatalf("expected error for test %s, got nil", test.name)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("unexpected error for test %s: %s", test.name, err.Error())
+		}
+		if !bytes.Equal(test.want, got) {
+			t.Fatalf("test %s failed, expected %s, got %s", test.name, string(test.want), string(got))
+		}
+	}
+}
+
+func Test_ValidateExtension(t *testing.T) {
+	temp := mustTempPath(t)
+	if err := os.WriteFile(temp, random.Bytes(100), 0644); err != nil {
+		t.Fatalf("failed to write random bytes to temp: %s", err.Error())
+	}
+	err := ValidateExtension(temp)
+	if err == nil {
+		t.Fatalf("invalid extension passed validation")
+	}
+}
+
+func Test_MakeDSN(t *testing.T) {
+	tests := []struct {
+		path       string
+		readOnly   bool
+		fkEnabled  bool
+		walEnabled bool
+		want       string
+	}{
+		{
+			path: "foo.db",
+			want: "file:foo.db?_fk=false&_journal=DELETE&_sync=0",
+		},
+		{
+			path:     "foo.db",
+			readOnly: true,
+			want:     "file:foo.db?_fk=false&_journal=DELETE&_query_only=true&_sync=0&mode=ro",
+		},
+		{
+			path:       "foo.db",
+			readOnly:   true,
+			walEnabled: true,
+			want:       "file:foo.db?_fk=false&_journal=WAL&_query_only=true&_sync=0&mode=ro",
+		},
+		{
+			path:      "foo.db",
+			readOnly:  true,
+			fkEnabled: true,
+			want:      "file:foo.db?_fk=true&_journal=DELETE&_query_only=true&_sync=0&mode=ro",
+		},
+	}
+
+	for _, test := range tests {
+		got := MakeDSN(test.path, test.readOnly, test.fkEnabled, test.walEnabled)
+		if test.want != got {
+			t.Fatalf("expected %s, got %s", test.want, got)
+		}
+	}
+}
+
+func Test_IsValidSQLiteOnDisk(t *testing.T) {
+	path := mustTempFile(t)
+
+	dsn := fmt.Sprintf("file:%s", path)
+	db := sql.OpenDB(newConnector(&sqlite3.SQLiteDriver{}, dsn))
+	_, err := db.Exec("CREATE TABLE foo (name TEXT)")
+	if err != nil {
+		t.Fatalf("failed to create table: %s", err.Error())
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("failed to close database: %s", err.Error())
+	}
+
+	if !IsValidSQLiteFile(path) {
+		t.Fatalf("good SQLite file marked as invalid")
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("failed to read SQLite file: %s", err.Error())
+	}
+	if !IsValidSQLiteData(data) {
+		t.Fatalf("good SQLite data marked as invalid")
+	}
+
+	randomPath := mustTempPath(t)
+	if err := os.WriteFile(randomPath, random.Bytes(100), 0644); err != nil {
+		t.Fatalf("failed to write random bytes to temp: %s", err.Error())
+	}
+	if IsValidSQLiteFile(randomPath) {
+		t.Fatalf("random bytes file marked as valid SQLite")
+	}
+}
+
+func Test_IsValidSQLiteCompressedOnDisk(t *testing.T) {
+	path := mustTempFile(t)
+
+	dsn := fmt.Sprintf("file:%s", path)
+	db := sql.OpenDB(ConnConfig{}.connector(dsn))
+	_, err := db.Exec("CREATE TABLE foo (name TEXT)")
+	if err != nil {
+		t.Fatalf("failed to create table: %s", err.Error())
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("failed to close database: %s", err.Error())
+	}
+
+	// Compress the SQLite file to a second path.
+	compressedPath := mustTempFile(t)
+	mustGzip(compressedPath, path)
+	if !IsValidSQLiteFileCompressed(compressedPath) {
+		t.Fatalf("good compressed SQLite file marked as invalid")
+	}
+
+	// Ensure non-existent file is marked as invalid.
+	if IsValidSQLiteFileCompressed("non-existent") {
+		t.Fatalf("non-existent compressed SQLite file marked as valid")
+	}
+
+	// Ensure that non-compressed SQLite files are marked as invalid.
+	if IsValidSQLiteFileCompressed(path) {
+		t.Fatalf("non-compressed SQLite file marked as valid")
+	}
+
+	// Compress the already compressed file, and check that it is marked
+	// as invalid. This is to check that a valid Gzip archive, but one
+	// that is not a valid SQLite file, is marked as invalid.
+	compressedCompressedPath := mustTempFile(t)
+	mustGzip(compressedCompressedPath, compressedPath)
+	if IsValidSQLiteFileCompressed(compressedCompressedPath) {
+		t.Fatalf("Gzip archive of non-SQLite file marked as valid")
+	}
+}
+
+func Test_IsWALModeEnabledOnDiskDELETE(t *testing.T) {
+	path := mustTempFile(t)
+
+	dsn := fmt.Sprintf("file:%s", path)
+	db := sql.OpenDB(newConnector(&sqlite3.SQLiteDriver{}, dsn))
+	_, err := db.Exec("CREATE TABLE foo (name TEXT)")
+	if err != nil {
+		t.Fatalf("failed to create table: %s", err.Error())
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("failed to close database: %s", err.Error())
+	}
+
+	d, err := IsDELETEModeEnabledSQLiteFile(path)
+	if err != nil {
+		t.Fatalf("failed to check DELETE mode: %s", err.Error())
+	}
+	if !d {
+		t.Fatalf("DELETE file marked as non-DELETE")
+	}
+	w, err := IsWALModeEnabledSQLiteFile(path)
+	if err != nil {
+		t.Fatalf("failed to check WAL mode: %s", err.Error())
+	}
+	if w {
+		t.Fatalf("non WAL file marked as WAL")
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("failed to read SQLite file: %s", err.Error())
+	}
+	if IsWALModeEnabled(data) {
+		t.Fatalf("non WAL data marked as WAL")
+	}
+	if !IsDELETEModeEnabled(data) {
+		t.Fatalf("data marked as non-DELETE")
+	}
+}
+
+func Test_IsWALModeEnabledOnDiskWAL(t *testing.T) {
+	path := mustTempFile(t)
+
+	dsn := fmt.Sprintf("file:%s", path)
+	db := sql.OpenDB(newConnector(&sqlite3.SQLiteDriver{}, dsn))
+	_, err := db.Exec("CREATE TABLE foo (name TEXT)")
+	if err != nil {
+		t.Fatalf("failed to create table: %s", err.Error())
+	}
+	_, err = db.Exec("PRAGMA journal_mode=WAL")
+	if err != nil {
+		t.Fatalf("failed to enable WAL mode: %s", err.Error())
+	}
+
+	_, err = db.Exec(`INSERT INTO foo(name) VALUES("fiona")`)
+	if err != nil {
+		t.Fatalf("error inserting record into table: %s", err.Error())
+	}
+
+	if !IsValidSQLiteWALFile(path + "-wal") {
+		t.Fatalf("WAL file marked not marked as valid")
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatalf("failed to close database: %s", err.Error())
+	}
+
+	w, err := IsWALModeEnabledSQLiteFile(path)
+	if err != nil {
+		t.Fatalf("failed to check WAL mode: %s", err.Error())
+	}
+	if !w {
+		t.Fatalf("WAL file marked as non-WAL")
+	}
+	d, err := IsDELETEModeEnabledSQLiteFile(path)
+	if err != nil {
+		t.Fatalf("failed to check DELETE mode: %s", err.Error())
+	}
+	if d {
+		t.Fatalf("WAL file marked as DELETE")
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("failed to read SQLite file: %s", err.Error())
+	}
+	if !IsWALModeEnabled(data) {
+		t.Fatalf("WAL data marked as non-WAL")
+	}
+	if IsDELETEModeEnabled(data) {
+		t.Fatalf("WAL data marked as DELETE")
+	}
+}
+
+func Test_EnsureDeleteMode(t *testing.T) {
+	path := mustTempFile(t)
+
+	db, err := Open(path, false, true)
+	if err != nil {
+		t.Fatalf("failed to open database in WAL mode: %s", err.Error())
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("failed to close database: %s", err.Error())
+	}
+	w, err := IsWALModeEnabledSQLiteFile(path)
+	if err != nil {
+		t.Fatalf("failed to check WAL mode: %s", err.Error())
+	}
+	if !w {
+		t.Fatalf("WAL file marked as non-WAL")
+	}
+
+	if err := EnsureDeleteMode(path); err != nil {
+		t.Fatalf("failed to ensure DELETE mode: %s", err.Error())
+	}
+	d, err := IsDELETEModeEnabledSQLiteFile(path)
+	if err != nil {
+		t.Fatalf("failed to check DELETE mode: %s", err.Error())
+	}
+	if !d {
+		t.Fatalf("database not marked as DELETE mode")
+	}
+}
+
+func Test_EnsureWALMode(t *testing.T) {
+	path := mustTempFile(t)
+
+	db, err := Open(path, false, false)
+	if err != nil {
+		t.Fatalf("failed to open database in WAL mode: %s", err.Error())
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("failed to close database: %s", err.Error())
+	}
+
+	_, err = IsWALModeEnabledSQLiteFile(path)
+	if err == nil {
+		t.Fatalf("expect error when checking WAL mode on zero-length file")
+	}
+
+	if err := EnsureWALMode(path); err != nil {
+		t.Fatalf("failed to ensure WAL mode: %s", err.Error())
+	}
+	w, err := IsWALModeEnabledSQLiteFile(path)
+	if err != nil {
+		t.Fatalf("failed to check WAL mode: %s", err.Error())
+	}
+	if !w {
+		t.Fatalf("database not marked as WAL mode")
+	}
+}
+
+func Test_IsValidSQLiteWALFile(t *testing.T) {
+	path := mustTempFile(t)
+
+	dsn := fmt.Sprintf("file:%s", path)
+	db := sql.OpenDB(newConnector(&sqlite3.SQLiteDriver{}, dsn))
+	_, err := db.Exec("PRAGMA journal_mode=WAL")
+	if err != nil {
+		t.Fatalf("failed to enable WAL mode: %s", err.Error())
+	}
+	_, err = db.Exec("CREATE TABLE foo (name TEXT)")
+	if err != nil {
+		t.Fatalf("failed to create table: %s", err.Error())
+	}
+	if !IsValidSQLiteWALFile(path + "-wal") {
+		t.Fatalf("WAL file marked as invalid")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("failed to close database: %s", err.Error())
+	}
+}
+
+func Test_CheckpointRemove(t *testing.T) {
+	// Non-WAL-mode database.
+	deleteModePath := mustTempFile(t)
+	dbDeleteMode, err := Open(deleteModePath, false, false)
+	if err != nil {
+		t.Fatalf("failed to open database in DELETE mode: %s", err.Error())
+	}
+	dbDeleteMode.Close()
+	if err := CheckpointRemove(deleteModePath); err == nil {
+		t.Fatalf("checkpointing non-WAL-mode database should fail")
+	}
+
+	// Empty WAL-mode database.
+	emptyPath := mustTempFile(t)
+	dbEmpty, err := Open(emptyPath, false, true)
+	if err != nil {
+		t.Fatalf("failed to open database in WAL mode: %s", err.Error())
+	}
+	dbEmpty.Close()
+	if !fsutil.FileExists(emptyPath + "-wal") {
+		t.Fatalf("empty WAL file not present")
+	}
+
+	if err := CheckpointRemove(emptyPath); err != nil {
+		t.Fatalf("failed to checkpoint empty database in WAL mode: %s", err.Error())
+	}
+	if fsutil.FileExists(emptyPath + "-wal") {
+		t.Fatalf("empty WAL file still present")
+	}
+
+	// WAL-mode database with non-empty WAL files.
+	path := mustTempFile(t)
+	db, err := Open(path, false, true)
+	if err != nil {
+		t.Fatalf("failed to open database in WAL mode: %s", err.Error())
+	}
+	defer db.Close()
+	_, err = db.ExecuteStringStmt("CREATE TABLE foo (name TEXT)")
+	if err != nil {
+		t.Fatalf("failed to create table: %s", err.Error())
+	}
+	_, err = db.ExecuteStringStmt(`INSERT INTO foo(name) VALUES("fiona")`)
+	if err != nil {
+		t.Fatalf("error inserting record into table: %s", err.Error())
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("failed to close database: %s", err.Error())
+	}
+	if err := CheckpointRemove(path); err != nil {
+		t.Fatalf("failed to checkpoint database in WAL mode: %s", err.Error())
+	}
+	w, err := IsWALModeEnabledSQLiteFile(path)
+	if err != nil {
+		t.Fatalf("failed to check WAL mode: %s", err.Error())
+	}
+	if !w {
+		t.Fatalf("database not marked as WAL mode")
+	}
+	if fsutil.FileExists(path + "-wal") {
+		t.Fatalf("WAL file still present")
+	}
+	db, err = Open(path, false, true)
+	if err != nil {
+		t.Fatalf("failed to open database in WAL mode: %s", err.Error())
+	}
+	defer db.Close()
+	rows, err := db.QueryStringStmt("SELECT * FROM foo")
+	if err != nil {
+		t.Fatalf("failed to query table: %s", err.Error())
+	}
+	if exp, got := `[{"columns":["name"],"types":["text"],"values":[["fiona"]]}]`, asJSON(rows); exp != got {
+		t.Fatalf("unexpected results for query, expected %s, got %s", exp, got)
+	}
+}
+
+// Test_WALReplayOK tests that WAL files are replayed as expected.
+func Test_WALReplayOK(t *testing.T) {
+	testFunc := func(t *testing.T, replayIntoDelete bool) {
+		dbPath := mustTempFile(t)
+		db, err := Open(dbPath, false, true)
+		if err != nil {
+			t.Fatalf("failed to open database in WAL mode: %s", err.Error())
+		}
+		defer db.Close()
+
+		n, err := db.GetCheckpointing()
+		if err != nil {
+			t.Fatalf("failed to get checkpoint value: %s", err.Error())
+		}
+		if exp, got := 0, n; exp != got {
+			t.Fatalf("unexpected checkpoint value, expected %d, got %d", exp, got)
+		}
+
+		dbFile := filepath.Base(dbPath)
+		walPath := dbPath + "-wal"
+		walFile := filepath.Base(walPath)
+
+		replayDir := t.TempDir()
+		replayDBPath := filepath.Join(replayDir, dbFile)
+
+		// Create and copy the SQLite file and WAL #1
+		if _, err := db.ExecuteStringStmt("CREATE TABLE foo (id INTEGER NOT NULL PRIMARY KEY, name TEXT)"); err != nil {
+			t.Fatalf("failed to create table: %s", err.Error())
+		}
+		if !fsutil.FileExists(walPath) {
+			t.Fatalf("WAL file at %s does not exist", walPath)
+		}
+		mustCopyFile(replayDBPath, dbPath)
+		mustCopyFile(filepath.Join(replayDir, walFile+"_001"), walPath)
+		if _, err := db.Checkpoint(CheckpointTruncate); err != nil {
+			t.Fatalf("failed to checkpoint database in WAL mode: %s", err.Error())
+		}
+
+		// Create and copy WAL #2
+		_, err = db.ExecuteStringStmt(`INSERT INTO foo(name) VALUES("fiona")`)
+		if err != nil {
+			t.Fatalf("error executing insertion into table: %s", err.Error())
+		}
+		if !fsutil.FileExists(walPath) {
+			t.Fatalf("WAL file at %s does not exist", walPath)
+		}
+		mustCopyFile(filepath.Join(replayDir, walFile+"_002"), walPath)
+		if _, err := db.Checkpoint(CheckpointTruncate); err != nil {
+			t.Fatalf("failed to checkpoint database in WAL mode: %s", err.Error())
+		}
+
+		// Create and copy WAL #3
+		_, err = db.ExecuteStringStmt(`INSERT INTO foo(name) VALUES("declan")`)
+		if err != nil {
+			t.Fatalf("error executing insertion into table: %s", err.Error())
+		}
+		if !fsutil.FileExists(walPath) {
+			t.Fatalf("WAL file at %s does not exist", walPath)
+		}
+		mustCopyFile(filepath.Join(replayDir, walFile+"_003"), walPath)
+
+		if err := db.Close(); err != nil {
+			t.Fatalf("failed to close database: %s", err.Error())
+		}
+
+		wals := []string{
+			filepath.Join(replayDir, walFile+"_001"),
+			filepath.Join(replayDir, walFile+"_002"),
+			filepath.Join(replayDir, walFile+"_003"),
+		}
+		if err := ReplayWAL(replayDBPath, wals, replayIntoDelete); err != nil {
+			t.Fatalf("failed to replay WAL files: %s", err.Error())
+		}
+
+		if replayIntoDelete {
+			d, err := IsDELETEModeEnabledSQLiteFile(replayDBPath)
+			if err != nil {
+				t.Fatalf("failed to check DELETE mode: %s", err.Error())
+			}
+			if !d {
+				t.Fatal("replayed database not marked as DELETE mode")
+			}
+		} else {
+			w, err := IsWALModeEnabledSQLiteFile(replayDBPath)
+			if err != nil {
+				t.Fatalf("failed to check WAL mode: %s", err.Error())
+			}
+			if !w {
+				t.Fatal("replayed database not marked as WAL mode")
+			}
+		}
+
+		replayedDB, err := Open(replayDBPath, false, true)
+		if err != nil {
+			t.Fatalf("failed to open replayed database: %s", err.Error())
+		}
+		defer replayedDB.Close()
+		rows, err := replayedDB.QueryStringStmt("SELECT * FROM foo")
+		if err != nil {
+			t.Fatalf("failed to query WAL table: %s", err.Error())
+		}
+		if exp, got := `[{"columns":["id","name"],"types":["integer","text"],"values":[[1,"fiona"],[2,"declan"]]}]`, asJSON(rows); exp != got {
+			t.Fatalf("unexpected results for query, expected %s, got %s", exp, got)
+		}
+	}
+
+	t.Run("replayIntoWAL", func(t *testing.T) {
+		testFunc(t, false)
+	})
+	t.Run("replayIntoDELETE", func(t *testing.T) {
+		testFunc(t, true)
+	})
+}
+
+// Test_WALReplayOK_Complex tests that WAL files are replayed as expected in a more
+// complex scenario, including showing the interaction with VACUUM.
+func Test_WALReplayOK_Complex(t *testing.T) {
+	srcPath := mustTempFile(t)
+	srcWALPath := srcPath + "-wal"
+	dstPath := srcPath + "-dst"
+
+	srcDB, err := Open(srcPath, false, true)
+	if err != nil {
+		t.Fatalf("failed to open database in WAL mode: %s", err.Error())
+	}
+	defer srcDB.Close()
+
+	//////////////////////////////////////////////////////////////////////////
+	// Create the very first table so first WAL is created.
+	if _, err := srcDB.ExecuteStringStmt("CREATE TABLE foo (id INTEGER NOT NULL PRIMARY KEY, name TEXT)"); err != nil {
+		t.Fatalf("failed to create table: %s", err.Error())
+	}
+	if _, err := srcDB.Checkpoint(CheckpointTruncate); err != nil {
+		t.Fatalf("failed to checkpoint database in WAL mode: %s", err.Error())
+	}
+	mustCopyFile(dstPath, srcPath)
+
+	//////////////////////////////////////////////////////////////////////////
+	// INSERT a bunch of records, sometimes doing a VACUUM,
+	// but always copying the WAL.
+	var dstWALs []string
+	for i := range 20 {
+		for range 2000 {
+			if _, err := srcDB.ExecuteStringStmt(fmt.Sprintf(`INSERT INTO foo(name) VALUES("fiona-%d")`, i)); err != nil {
+				t.Fatalf("error executing insertion into table: %s", err.Error())
+			}
+		}
+
+		if i%5 == 0 {
+			if err := srcDB.Vacuum(); err != nil {
+				t.Fatalf("failed to vacuum database during INSERT: %s", err.Error())
+			}
+		}
+
+		// Now copy the WAL! Has to happen after any possible VACUUM since the VACUUM will
+		// rewrite the WAL.
+		dstWALPath := fmt.Sprintf("%s-%d", dstPath, i)
+		mustCopyFile(dstWALPath, srcWALPath)
+		dstWALs = append(dstWALs, dstWALPath)
+		if _, err := srcDB.Checkpoint(CheckpointTruncate); err != nil {
+			t.Fatalf("failed to checkpoint database in WAL mode: %s", err.Error())
+		}
+	}
+
+	//////////////////////////////////////////////////////////////////////////
+	// Create some other type of transactions in src - first DELETE, then UPDATE.
+	if _, err := srcDB.ExecuteStringStmt(`DELETE FROM foo WHERE id >= 100 AND id <= 200`); err != nil {
+		t.Fatalf("error executing deletion from table: %s", err.Error())
+	}
+	if err := srcDB.Vacuum(); err != nil {
+		t.Fatalf("failed to vacuum database post DELETE: %s", err.Error())
+	}
+	dstWALPath := fmt.Sprintf("%s-postdelete", dstPath)
+	mustCopyFile(dstWALPath, srcWALPath)
+	dstWALs = append(dstWALs, dstWALPath)
+	if _, err := srcDB.Checkpoint(CheckpointTruncate); err != nil {
+		t.Fatalf("failed to checkpoint database in WAL mode: %s", err.Error())
+	}
+
+	if _, err := srcDB.ExecuteStringStmt(`UPDATE foo SET name="fiona-updated" WHERE id >= 300 AND id <= 600`); err != nil {
+		t.Fatalf("error executing update of table: %s", err.Error())
+	}
+	dstWALPath = fmt.Sprintf("%s-postupdate", dstPath)
+	mustCopyFile(dstWALPath, srcWALPath)
+	dstWALs = append(dstWALs, dstWALPath)
+	if _, err := srcDB.Checkpoint(CheckpointTruncate); err != nil {
+		t.Fatalf("failed to checkpoint database in WAL mode: %s", err.Error())
+	}
+
+	//////////////////////////////////////////////////////////////////////////
+	// Create a bunch of new tables, copy the WAL afterwards.
+	for i := range 20 {
+		createTable := fmt.Sprintf("CREATE TABLE bar%d (id INTEGER NOT NULL PRIMARY KEY, name TEXT)", i)
+		if _, err := srcDB.ExecuteStringStmt(createTable); err != nil {
+			t.Fatalf("failed to create table: %s", err.Error())
+		}
+	}
+	dstWALPath = fmt.Sprintf("%s-create-tables", dstPath)
+	mustCopyFile(dstWALPath, srcWALPath)
+	dstWALs = append(dstWALs, dstWALPath)
+	if _, err := srcDB.Checkpoint(CheckpointTruncate); err != nil {
+		t.Fatalf("failed to checkpoint database in WAL mode: %s", err.Error())
+	}
+
+	//////////////////////////////////////////////////////////////////////////
+	// Do a VACUUM and copy the WAL again, to test the flow of copying the WAL
+	// immediately before a VACUUM (up above)
+	if err := srcDB.Vacuum(); err != nil {
+		t.Fatalf("failed to vacuum database post CREATE: %s", err.Error())
+	}
+	dstWALPath = fmt.Sprintf("%s-post-create-tables", dstPath)
+	mustCopyFile(dstWALPath, srcWALPath)
+	dstWALs = append(dstWALs, dstWALPath)
+	if _, err := srcDB.Checkpoint(CheckpointTruncate); err != nil {
+		t.Fatalf("failed to checkpoint database in WAL mode: %s", err.Error())
+	}
+
+	// Replay all the WALs into dst and check the data looks good. Then compare
+	// the data in src and dst.
+	if err := ReplayWAL(dstPath, dstWALs, false); err != nil {
+		t.Fatalf("failed to replay WALs: %s", err.Error())
+	}
+	dstDB, err := Open(dstPath, false, true)
+	if err != nil {
+		t.Fatalf("failed to open dst database: %s", err.Error())
+	}
+	defer dstDB.Close()
+
+	// Run various queries to make sure src and dst are the same.
+	for _, q := range []string{
+		"SELECT COUNT(*) FROM foo",
+		"SELECT COUNT(*) FROM foo WHERE name='fiona-updated'",
+		"SELECT COUNT(*) FROM foo WHERE name='no-one'",
+		"SELECT COUNT(*) FROM sqlite_master WHERE type='table'",
+	} {
+		r, err := srcDB.QueryStringStmt(q)
+		if err != nil {
+			t.Fatalf("failed to query srcDB table: %s", err.Error())
+		}
+		srcRes := asJSON(r)
+
+		r, err = dstDB.QueryStringStmt(q)
+		if err != nil {
+			t.Fatalf("failed to query dstDB table: %s", err.Error())
+		}
+		if exp, got := srcRes, asJSON(r); exp != got {
+			t.Fatalf("unexpected results for query (%s) of dst, expected %s, got %s", q, exp, got)
+		}
+	}
+
+	// Finally, run an integrity check on dst.
+	res, err := dstDB.VerifyIntegrity()
+	if err != nil {
+		t.Fatalf("failed to run integrity check on dst: %s", err.Error())
+	}
+	if !res.OK {
+		t.Fatalf("integrity check failed on dst: %v", res.Issues)
+	}
+}
+
+func Test_WALReplayFailures(t *testing.T) {
+	t.Run("directory mismatch", func(t *testing.T) {
+		dbDir := t.TempDir()
+		walDir := t.TempDir()
+
+		err := ReplayWAL(filepath.Join(dbDir, "foo.db"), []string{filepath.Join(walDir, "foo.db-wal")}, false)
+		if err != ErrWALReplayDirectoryMismatch {
+			t.Fatalf("expected %s, got %s", ErrWALReplayDirectoryMismatch, err.Error())
+		}
+	})
+	t.Run("wal already exists", func(t *testing.T) {
+		dbDir := t.TempDir()
+		dbPath := filepath.Join(dbDir, "foo.db")
+		walPath := dbPath + "-wal"
+		someOtherWALPath := filepath.Join(dbDir, "someother-wal")
+
+		// Create some other WAL file to ensure we don't get error about missing WAL.
+		os.WriteFile(someOtherWALPath, []byte("not a real wal"), 0644)
+
+		os.WriteFile(dbPath, []byte("not a real db"), 0644)
+		os.WriteFile(walPath, []byte("not a real wal"), 0644)
+
+		err := ReplayWAL(dbPath, []string{someOtherWALPath}, false)
+		if err != ErrWALAlreadyExists {
+			t.Fatalf("expected %s, got %s", ErrWALAlreadyExists, err.Error())
+		}
+	})
+}
+
+func mustGzip(dst, src string) {
+	dstF, err := os.Create(dst)
+	if err != nil {
+		panic(err)
+	}
+	defer dstF.Close()
+
+	gw := gzip.NewWriter(dstF)
+	defer gw.Close()
+
+	srcF, err := os.Open(src)
+	if err != nil {
+		panic(err)
+	}
+	defer srcF.Close()
+
+	_, err = io.Copy(gw, srcF)
+	if err != nil {
+		panic(err)
+	}
+
+	if err := gw.Close(); err != nil {
+		panic(err)
+	}
+
+	if err := dstF.Close(); err != nil {
+		panic(err)
+	}
+
+	if err := srcF.Close(); err != nil {
+		panic(err)
+	}
+}
